@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Local MedASR dictation server with private SQLite notes."""
+import argparse
+import datetime
+import hashlib
+import hmac
+import io
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import ssl
+import string
+import subprocess
+import threading
+import time
+import zipfile
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+from devices import resolve_device
+
+ROOT = Path(__file__).resolve().parent
+DB = ROOT / 'medasr.sqlite3'
+MAX_AUDIO = 64 * 1024 * 1024
+MAX_JSON = 2 * 1024 * 1024
+state = {'status': 'loading', 'message': 'Loading MedASR on Apple GPU…'}
+recognizer = None
+inference_lock = threading.Lock()
+sessions = {}
+session_lock = threading.Lock()
+pairings = {}
+pairing_lock = threading.Lock()
+
+
+def recognize_audio(audio_bytes):
+    if state['status'] != 'ready':
+        raise RuntimeError('The model is not ready yet.')
+    if not inference_lock.acquire(blocking=False):
+        raise RuntimeError('Another transcription is in progress; try again.')
+    try:
+        import librosa
+        import soundfile as sf
+        data, rate = sf.read(io.BytesIO(audio_bytes), dtype='float32', always_2d=True)
+        if not len(data) or rate < 8000 or rate > 192000:
+            raise ValueError('Invalid audio recording.')
+        audio = data.mean(axis=1)
+        if rate != 16000:
+            audio = librosa.resample(audio, orig_sr=rate, target_sr=16000)
+        result = recognizer({'array': audio, 'sampling_rate': 16000}, chunk_length_s=20, stride_length_s=2)
+        return format_transcript(result['text'])
+    finally:
+        inference_lock.release()
+
+
+def format_transcript(text):
+    """Render MedASR's spoken punctuation and section markers as report text."""
+    text = re.sub(r'</?s>|<\|endoftext\|>', '', text, flags=re.IGNORECASE)
+    tokens = {'period': '.', 'comma': ',', 'colon': ':', 'semicolon': ';',
+              'question mark': '?', 'exclamation mark': '!',
+              'new paragraph': '\n\n', 'new line': '\n'}
+    text = re.sub(r'\{([^{}]+)\}', lambda m: tokens.get(m.group(1).strip().lower(), m.group(0)), text)
+    text = re.sub(r'\s*\[([A-Za-z][A-Za-z /-]{0,60})\]\s*', lambda m: '\n\n' + m.group(1).strip().upper() + ': ', text)
+    text = re.sub(r'[ \t]+([.,:;?!])', r'\1', text)
+    text = re.sub(r':\s*:', ':', text)
+    text = re.sub(r'([^\s\n])\n', r'\1\n', text)
+    text = re.sub(r'[ \t]*\n[ \t]*', '\n', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
+
+
+def connect():
+    db = sqlite3.connect(DB, timeout=15)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA foreign_keys=ON')
+    db.execute('PRAGMA busy_timeout=15000')
+    return db
+
+
+def init_db():
+    # Create with owner-only permissions from the outset; WAL files inherit these permissions.
+    fd = os.open(DB, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    with connect() as db:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.executescript('''
+          CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            password_hash TEXT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title TEXT NOT NULL, content TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE INDEX IF NOT EXISTS notes_user_updated ON notes(user_id, updated_at DESC);
+          CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          INSERT OR IGNORE INTO app_settings (key, value) VALUES ('note_sharing', '0');
+        ''')
+        # Serialize migration and ID assignment across simultaneous starts.
+        db.execute('BEGIN IMMEDIATE')
+        if 'public_id' not in {row['name'] for row in db.execute('PRAGMA table_info(notes)')}:
+            db.execute('ALTER TABLE notes ADD COLUMN public_id TEXT')
+        db.execute('CREATE UNIQUE INDEX IF NOT EXISTS notes_public_id ON notes(public_id)')
+        for row in db.execute('SELECT id FROM notes WHERE public_id IS NULL').fetchall():
+            db.execute('UPDATE notes SET public_id=? WHERE id=?', (new_note_id(db), row['id']))
+
+
+def new_note_id(db):
+    alphabet = string.ascii_uppercase + string.digits
+    for _ in range(100):
+        candidate = ''.join(secrets.choice(alphabet) for _ in range(5))
+        if not db.execute('SELECT 1 FROM notes WHERE public_id=?', (candidate,)).fetchone():
+            return candidate
+    raise RuntimeError('Could not allocate a unique note ID.')
+
+
+def password_hash(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.scrypt(password.encode('utf-8'), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
+    return salt + '$' + digest
+
+
+def check_password(password, stored):
+    return hmac.compare_digest(password_hash(password, stored.split('$')[0]), stored)
+
+
+def load_model(device):
+    global recognizer
+    try:
+        import torch
+        requested_device = device
+        device = resolve_device(device, torch)
+        state.update(message=f'Loading MedASR on {device.upper()}…')
+        print(f'Loading MedASR on {device.upper()} (requested: {requested_device}).', flush=True)
+        from transformers import pipeline
+        recognizer = pipeline('automatic-speech-recognition', model='google/medasr', device=device)
+        state.update(status='ready', message=f'Ready · {device.upper()}')
+    except Exception as exc:
+        state.update(status='error', message=str(exc))
+        print(f'Model loading failed: {exc}', flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_data(self, code, data, content_type, cookie=None, disposition=None):
+        self.send_response(code)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        if cookie is not None:
+            self.send_header('Set-Cookie', cookie)
+        if disposition is not None:
+            self.send_header('Content-Disposition', disposition)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def json(self, code, obj, cookie=None):
+        self.send_data(code, json.dumps(obj).encode(), 'application/json; charset=utf-8', cookie)
+
+    def valid_host(self):
+        host = self.headers.get('Host', '')
+        try:
+            parsed = urlsplit('https://' + host)
+            if parsed.port != self.server.server_port or parsed.username or parsed.password:
+                return False
+            if parsed.hostname == 'localhost':
+                return True
+            return ipaddress.ip_address(parsed.hostname).version == 4
+        except (ValueError, TypeError):
+            return False
+
+    def valid_origin(self):
+        return self.valid_host() and self.headers.get('Origin', '') == 'https://' + self.headers.get('Host', '')
+
+    def user(self):
+        try:
+            cookies = SimpleCookie(self.headers.get('Cookie', ''))
+            token = cookies['medasr_session'].value
+        except (KeyError, ValueError):
+            return None
+        with session_lock:
+            session = sessions.get(token)
+            if not session or session[1] < time.time():
+                sessions.pop(token, None)
+                return None
+            user_id = session[0]
+        with connect() as db:
+            user = db.execute('SELECT id, username, is_admin FROM users WHERE id=?', (user_id,)).fetchone()
+        return dict(user) if user else None
+
+    def read_body(self, limit):
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            raise ValueError('Invalid request size.')
+        if size <= 0 or size > limit:
+            raise ValueError('Request is empty or too large.')
+        return self.rfile.read(size)
+
+    def read_json(self):
+        try:
+            value = json.loads(self.read_body(MAX_JSON))
+        except (ValueError, UnicodeDecodeError):
+            raise ValueError('Invalid or oversized request.')
+        if not isinstance(value, dict):
+            raise ValueError('Invalid request.')
+        return value
+
+    def credentials(self, data):
+        username, password = data.get('username'), data.get('password')
+        if not isinstance(username, str) or not 1 <= len(username.strip()) <= 64:
+            raise ValueError('Username must contain 1–64 characters.')
+        if not isinstance(password, str) or not 8 <= len(password) <= 256:
+            raise ValueError('Password must contain 8–256 characters.')
+        return username.strip(), password
+
+    def do_GET(self):
+        if not self.valid_host():
+            return self.json(403, {'error': 'Invalid host.'})
+        if self.path == '/':
+            return self.send_data(200, (ROOT / 'web' / 'index.html').read_bytes(), 'text/html; charset=utf-8')
+        if self.path == '/api/session':
+            with connect() as db:
+                setup = db.execute('SELECT 1 FROM users LIMIT 1').fetchone() is None
+                sharing = db.execute("SELECT value FROM app_settings WHERE key='note_sharing'").fetchone()[0] == '1'
+            return self.json(200, {'setup_required': setup, 'user': self.user(), 'sharing_enabled': sharing})
+        user = self.user()
+        if not user:
+            return self.json(401, {'error': 'Please sign in.'})
+        if self.path == '/api/helper/download':
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                for name in ('helper.py', 'requirements.txt', 'Start-Mac.command', 'Start-Windows.bat', 'README.txt'):
+                    archive.write(ROOT / 'desktop-helper' / name, 'MedASR-Desktop-Helper/' + name)
+            return self.send_data(200, buffer.getvalue(), 'application/zip', disposition='attachment; filename="MedASR-Desktop-Helper.zip"')
+        if self.path == '/api/status':
+            return self.json(200, state.copy())
+        if self.path == '/api/notes':
+            with connect() as db:
+                notes = [dict(row) for row in db.execute('SELECT id, public_id, title, created_at, updated_at FROM notes WHERE user_id=? ORDER BY updated_at DESC, id DESC', (user['id'],))]
+            return self.json(200, {'notes': notes})
+        if self.path.startswith('/api/notes/'):
+            try:
+                note_id = int(self.path.removeprefix('/api/notes/'))
+            except ValueError:
+                return self.json(404, {'error': 'Note not found.'})
+            with connect() as db:
+                note = db.execute('SELECT id, public_id, title, content, created_at, updated_at FROM notes WHERE id=? AND user_id=?', (note_id, user['id'])).fetchone()
+            return self.json(200, dict(note)) if note else self.json(404, {'error': 'Note not found.'})
+        if self.path == '/api/users' and user['is_admin']:
+            with connect() as db:
+                users = [dict(row) for row in db.execute('SELECT id, username, is_admin, created_at FROM users ORDER BY id')]
+            return self.json(200, {'users': users})
+        return self.json(404, {'error': 'Not found.'})
+
+    def do_POST(self):
+        if self.path == '/api/helper/transcribe':
+            if not self.valid_host() or self.headers.get('Origin'):
+                return self.json(403, {'error': 'Invalid helper request.'})
+            try:
+                return self.helper_transcribe()
+            except Exception as exc:
+                return self.json(400, {'error': str(exc)})
+        if not self.valid_origin():
+            return self.json(403, {'error': 'Request must come from the local application.'})
+        try:
+            self.post()
+        except ValueError as exc:
+            self.json(400, {'error': str(exc)})
+        except sqlite3.IntegrityError:
+            self.json(409, {'error': 'That username is already in use.'})
+        except Exception as exc:
+            print(f'Request failed: {exc}', flush=True)
+            self.json(500, {'error': 'The request failed. Check Terminal for details.'})
+
+    def post(self):
+        if self.path in ('/api/setup', '/api/login'):
+            data = self.read_json()
+            username, password = self.credentials(data)
+            with connect() as db:
+                if self.path == '/api/setup':
+                    db.execute('BEGIN IMMEDIATE')
+                    if db.execute('SELECT 1 FROM users LIMIT 1').fetchone():
+                        return self.json(403, {'error': 'Admin account already exists.'})
+                    cursor = db.execute('INSERT INTO users (username,password_hash,is_admin) VALUES (?,?,1)', (username, password_hash(password)))
+                    user_id = cursor.lastrowid
+                else:
+                    user = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+                    if not user or not check_password(password, user['password_hash']):
+                        return self.json(401, {'error': 'Incorrect username or password.'})
+                    user_id = user['id']
+            token = secrets.token_urlsafe(32)
+            with session_lock:
+                sessions[token] = (user_id, time.time() + 12 * 3600)
+            return self.json(200, {'ok': True}, f'medasr_session={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=43200')
+        user = self.user()
+        if not user:
+            return self.json(401, {'error': 'Please sign in.'})
+        if self.path == '/api/logout':
+            cookies = SimpleCookie(self.headers.get('Cookie', ''))
+            with session_lock:
+                sessions.pop(cookies['medasr_session'].value, None)
+            with pairing_lock:
+                for key in [k for k, p in pairings.items() if p['session'] == cookies['medasr_session'].value]:
+                    del pairings[key]
+            return self.json(200, {'ok': True}, 'medasr_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0')
+        if self.path == '/api/pair':
+            cookies = SimpleCookie(self.headers.get('Cookie', ''))
+            session_token = cookies['medasr_session'].value
+            helper_token = secrets.token_urlsafe(32)
+            receiver_token = secrets.token_urlsafe(32)
+            with pairing_lock:
+                for key in [k for k, p in pairings.items() if p['expires'] < time.time()]:
+                    del pairings[key]
+                pairings[helper_token] = {'receiver': receiver_token, 'user': user['id'], 'session': session_token, 'expires': time.time() + 1800, 'items': []}
+            pem = (ROOT / 'local-cert.pem').read_text()
+            fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+            return self.json(200, {'helper_token': helper_token, 'receiver_token': receiver_token, 'fingerprint': fingerprint})
+        if self.path in ('/api/pair/poll', '/api/pair/close'):
+            data = self.read_json()
+            receiver = data.get('receiver_token')
+            cookies = SimpleCookie(self.headers.get('Cookie', ''))
+            session_token = cookies['medasr_session'].value
+            with pairing_lock:
+                key = next((k for k, p in pairings.items() if p['receiver'] == receiver and p['session'] == session_token and p['user'] == user['id'] and p['expires'] > time.time()), None)
+                if not key:
+                    return self.json(404, {'error': 'Pairing expired. Connect the helper again.'})
+                if self.path.endswith('/close'):
+                    del pairings[key]
+                    return self.json(200, {'ok': True})
+                pairing = pairings[key]
+                pairing['expires'] = time.time() + 1800
+                acknowledged = data.get('ack')
+                if acknowledged:
+                    pairing['items'] = [item for item in pairing['items'] if item['id'] != acknowledged]
+                return self.json(200, {'items': list(pairing['items'])})
+        if self.path == '/api/users':
+            if not user['is_admin']:
+                return self.json(403, {'error': 'Admin access required.'})
+            username, password = self.credentials(self.read_json())
+            with connect() as db:
+                db.execute('INSERT INTO users (username,password_hash) VALUES (?,?)', (username, password_hash(password)))
+            return self.json(201, {'ok': True})
+        if self.path == '/api/admin/sharing':
+            if not user['is_admin']:
+                return self.json(403, {'error': 'Admin access required.'})
+            enabled = self.read_json().get('enabled')
+            if type(enabled) is not bool:
+                raise ValueError('Invalid sharing setting.')
+            with connect() as db:
+                db.execute("UPDATE app_settings SET value=? WHERE key='note_sharing'", ('1' if enabled else '0',))
+            return self.json(200, {'sharing_enabled': enabled})
+        if self.path in ('/api/shared/users', '/api/shared/list', '/api/shared/note'):
+            data = self.read_json()
+            with connect() as db:
+                # Check the setting for every request, including direct API calls.
+                db.execute('BEGIN')
+                setting = db.execute("SELECT value FROM app_settings WHERE key='note_sharing'").fetchone()
+                if not setting or setting[0] != '1':
+                    return self.json(403, {'error': 'Note sharing is disabled by the administrator.'})
+                if self.path == '/api/shared/users':
+                    order = data.get('order', 'asc')
+                    if order not in ('asc', 'desc'):
+                        raise ValueError('Invalid sort order.')
+                    sql = 'SELECT id, username FROM users WHERE id != ? ORDER BY username COLLATE NOCASE ' + ('ASC' if order == 'asc' else 'DESC')
+                    return self.json(200, {'users': [dict(row) for row in db.execute(sql, (user['id'],))]})
+                if self.path == '/api/shared/list':
+                    owner = data.get('user_id')
+                    if type(owner) is not int or owner == user['id']:
+                        raise ValueError('Invalid user.')
+                    rows = db.execute('SELECT public_id, title, created_at, updated_at FROM notes WHERE user_id=? ORDER BY updated_at DESC, id DESC', (owner,)).fetchall()
+                    return self.json(200, {'notes': [dict(row) for row in rows]})
+                public_id = data.get('public_id')
+                if not isinstance(public_id, str) or not re.fullmatch(r'[A-Z0-9]{5}', public_id.strip().upper()):
+                    raise ValueError('Enter a five-character note ID.')
+                note = db.execute('SELECT n.public_id, n.title, n.content, n.created_at, n.updated_at, u.username FROM notes n JOIN users u ON u.id=n.user_id WHERE n.public_id=? AND n.user_id != ?', (public_id.strip().upper(), user['id'])).fetchone()
+                return self.json(200, dict(note)) if note else self.json(404, {'error': 'Note not found.'})
+        if self.path == '/api/notes/save':
+            data = self.read_json()
+            title, content, note_id = data.get('title'), data.get('content'), data.get('id')
+            if not isinstance(title, str) or len(title.strip()) > 200 or not isinstance(content, str) or len(content) > 1000000:
+                raise ValueError('Invalid note title or text.')
+            title = title.strip() or 'Untitled note'
+            with connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if note_id is None:
+                    note_id = db.execute('INSERT INTO notes (user_id,title,content,public_id) VALUES (?,?,?,?)', (user['id'], title, content, new_note_id(db))).lastrowid
+                elif type(note_id) is int:
+                    result = db.execute('UPDATE notes SET title=?,content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?', (title, content, note_id, user['id']))
+                    if not result.rowcount:
+                        return self.json(404, {'error': 'Note not found.'})
+                else:
+                    raise ValueError('Invalid note ID.')
+                note = dict(db.execute('SELECT id, public_id, title, created_at, updated_at FROM notes WHERE id=? AND user_id=?', (note_id, user['id'])).fetchone())
+            return self.json(200, note)
+        if self.path == '/api/notes/delete':
+            note_id = self.read_json().get('id')
+            if type(note_id) is not int:
+                raise ValueError('Invalid note ID.')
+            with connect() as db:
+                deleted = db.execute('DELETE FROM notes WHERE id=? AND user_id=?', (note_id, user['id'])).rowcount
+            return self.json(200, {'ok': True}) if deleted else self.json(404, {'error': 'Note not found.'})
+        if self.path == '/api/transcribe':
+            audio_bytes = self.read_body(MAX_AUDIO)
+            try:
+                return self.json(200, {'text': recognize_audio(audio_bytes)})
+            except RuntimeError as exc:
+                return self.json(503, {'error': str(exc)})
+        return self.json(404, {'error': 'Not found.'})
+
+    def helper_transcribe(self):
+        auth = self.headers.get('Authorization', '')
+        token = auth.removeprefix('Bearer ') if auth.startswith('Bearer ') else ''
+        with pairing_lock:
+            pairing = pairings.get(token)
+            if not pairing or pairing['expires'] <= time.time():
+                return self.json(401, {'error': 'Pairing expired. Connect again.'})
+            with session_lock:
+                session = sessions.get(pairing['session'])
+                if not session or session[1] <= time.time():
+                    return self.json(401, {'error': 'Browser session expired. Connect again.'})
+            if len(pairing['items']) >= 20:
+                return self.json(429, {'error': 'Open the paired note to receive pending dictations.'})
+        result = recognize_audio(self.read_body(MAX_AUDIO))
+        with pairing_lock:
+            if pairings.get(token) is not pairing or pairing['expires'] <= time.time():
+                return self.json(409, {'error': 'Pairing closed while transcribing.'})
+            pairing['items'].append({'id': secrets.token_urlsafe(12), 'text': result})
+        return self.json(200, {'ok': True})
+
+
+def ensure_certificate():
+    cert, key = ROOT / 'local-cert.pem', ROOT / 'local-key.pem'
+    if cert.exists() and key.exists():
+        return cert, key
+    addresses = {'127.0.0.1'}
+    try:
+        for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addresses.add(entry[4][0])
+    except OSError:
+        pass
+    for interface in ('en0', 'en1', 'en2'):
+        try:
+            ip = subprocess.run(['ipconfig', 'getifaddr', interface], capture_output=True, text=True, timeout=2).stdout.strip()
+            if ipaddress.ip_address(ip).version == 4:
+                addresses.add(ip)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    san = 'DNS:localhost,' + ','.join('IP:' + ip for ip in sorted(addresses))
+    old_umask = os.umask(0o077)
+    try:
+        try:
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-keyout', str(key), '-out', str(cert), '-days', '365', '-subj', '/CN=MedASR local server', '-addext', 'subjectAltName=' + san], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            # Windows commonly has no openssl executable; use the Python package.
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+            from cryptography.x509.oid import NameOID
+            private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'MedASR local server')])
+            now = datetime.datetime.now(datetime.timezone.utc)
+            cert_obj = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(private_key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(minutes=5))
+                .not_valid_after(now + datetime.timedelta(days=365))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName('localhost')] + [x509.IPAddress(ipaddress.ip_address(ip)) for ip in sorted(addresses)]), critical=False)
+                .sign(private_key, hashes.SHA256()))
+            key.write_bytes(private_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            cert.write_bytes(cert_obj.public_bytes(serialization.Encoding.PEM))
+    finally:
+        os.umask(old_umask)
+    return cert, key
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--host', default='0.0.0.0')
+    parser.add_argument('--device', choices=['mps', 'cuda', 'cpu', 'auto'], default='mps', help='Inference device (default: mps; auto prefers CUDA, then MPS, then CPU)')
+    args = parser.parse_args()
+    init_db()
+    cert, key = ensure_certificate()
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=load_model, args=(args.device,), daemon=True).start()
+    print(f'Open https://127.0.0.1:{server.server_port} on this Mac, or https://YOUR-MAC-IP:{server.server_port} on your network. Press Ctrl+C to stop.', flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print('\nStopping server.')
+    finally:
+        server.server_close()
+
+
+if __name__ == '__main__':
+    main()
