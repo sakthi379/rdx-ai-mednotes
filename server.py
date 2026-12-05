@@ -240,8 +240,8 @@ class Handler(BaseHTTPRequestHandler):
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
                 for name in ('helper.py', 'requirements.txt', 'Start-Mac.command', 'Start-Windows.bat', 'README.txt'):
-                    archive.write(ROOT / 'desktop-helper' / name, 'MedASR-Desktop-Helper/' + name)
-            return self.send_data(200, buffer.getvalue(), 'application/zip', disposition='attachment; filename="MedASR-Desktop-Helper.zip"')
+                    archive.write(ROOT / 'desktop-helper' / name, 'RDX-AI-MedNotes-Helper/' + name)
+            return self.send_data(200, buffer.getvalue(), 'application/zip', disposition='attachment; filename="RDX-AI-MedNotes-Helper.zip"')
         if self.path == '/api/status':
             return self.json(200, state.copy())
         if self.path == '/api/notes':

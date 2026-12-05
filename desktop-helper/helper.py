@@ -184,11 +184,11 @@ def update_status():
 
 
 root = tk.Tk()
-root.title('MedASR desktop helper')
+root.title('RDX AI MedNotes helper')
 root.geometry('560x320')
 frame = ttk.Frame(root, padding=18)
 frame.pack(fill='both', expand=True)
-ttk.Label(frame, text='MedASR push-to-talk', font=('', 16, 'bold')).pack(anchor='w')
+ttk.Label(frame, text='RDX AI MedNotes push-to-talk', font=('', 16, 'bold')).pack(anchor='w')
 ttk.Label(frame, text='Paste the pairing code from your open MedASR note:').pack(anchor='w', pady=(12, 4))
 code = tk.Text(frame, height=4, wrap='word')
 code.pack(fill='x')

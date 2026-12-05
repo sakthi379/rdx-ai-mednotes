@@ -1,8 +1,18 @@
-# MedASR Dictation
+# RDX AI MedNotes
 
-A self-hosted browser-based dictation and notes app using [Google MedASR](https://huggingface.co/google/medasr). Run the model on a server computer, then record from a browser on that machine or another device on your local network.
+**Self-hosted medical speech-to-text and radiology dictation using [Google MedASR](https://huggingface.co/google/medasr).** Record from a browser, transcribe on your own server, and edit and save notes for later. Designed for people exploring local medical dictation workflows, including radiologists, doctors and medical trainees.
 
-The app includes individual accounts, editable notes, optional administrator-enabled read-only sharing, and a downloadable desktop helper for push-to-talk while another app is in front. It supports Apple GPU (MPS), NVIDIA GPU (CUDA), and CPU inference. The model runs in full precision.
+RDX AI MedNotes is a browser-based medical transcription and note-taking project. Run the model on a Mac or Windows server and use a microphone on that computer or another device on your local network. Audio is sent to your server for transcription; model access and downloads require Hugging Face. The application is independent of Google and uses MedASR under its separate model terms.
+
+## Features
+
+- **Medical and radiology dictation:** Start and stop microphone recording to generate editable text from spoken medical notes. The app formats MedASR punctuation and section markers.
+- **Self-hosted speech recognition:** Run inference on Apple GPU (MPS), NVIDIA GPU (CUDA), or CPU. The model runs in full precision.
+- **Browser-based notes:** Save notes with an ID and timestamps; insert new dictation at the cursor.
+- **Multiple users:** An administrator creates accounts. Optional, admin-enabled sharing lets signed-in users browse and read one another's saved notes.
+- **Push-to-talk:** Hold Shift + Z in the browser, or use the downloadable Mac/Windows helper to dictate while another app is in front.
+
+This project is a prototype for trying self-hosted clinical and radiology speech-to-text workflows. It does not provide a DICOM viewer or a PACS integration. It does not create a final report automatically. Review every transcription and edit it as needed.
 
 > **Before deployment:** This is a basic self-hosted application, not a production-hardened medical system. The first visitor can create the administrator account, the default server listens on all network interfaces, and the SQLite database is not encrypted. Limit network access and secure the host and backups. Review transcriptions before any clinical use. Read [Security and privacy](#security-and-privacy) before using sensitive information.
 
@@ -99,6 +109,28 @@ The helper is a Python utility, not a packaged installer. It must be run on each
 - The server creates a self-signed TLS certificate, and the first visitor can create the administrator account. Restrict access during setup. Grant access only to trusted users and devices.
 - Sharing, when enabled, exposes all users' saved notes to every signed-in account. This is not per-note or per-user permission control.
 - Session cookies expire after 12 hours or a server restart. Never commit your database, keys, certificate, environment, tokens or model files.
+
+## Frequently asked questions
+
+### Is this a medical dictation and radiology speech-to-text tool?
+
+Yes. It uses Google MedASR to transcribe microphone recordings into editable notes. It can be explored for radiology reporting and other medical dictation workflows; accuracy varies with the speaker, recording and terminology.
+
+### Can I run medical speech recognition locally?
+
+The model runs on the server computer you set up, and clients on your local network send recordings to that server. Initial installation, Hugging Face authentication and downloading the model require internet access. Do not assume an existing installation is offline without checking its local configuration.
+
+### Is dictation real-time?
+
+Recording uses a start/stop workflow: the app transcribes after recording stops. The optional desktop helper provides push-to-talk, but does not stream live transcription.
+
+### Can multiple doctors use one server?
+
+An administrator can create separate user accounts. Sharing is disabled by default; when enabled, all signed-in users can read each other's saved notes. Only one transcription runs at a time.
+
+### Does this include Google MedASR or allow unrestricted use of the model?
+
+The model weights are not bundled. Each deployer must obtain access through Hugging Face and follow the model's separate terms. The application's own license is a separate matter.
 
 ## Model and code terms
 
