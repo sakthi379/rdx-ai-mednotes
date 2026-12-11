@@ -8,7 +8,7 @@ RDX AI MedNotes is a browser-based medical transcription and note-taking project
 
 - **Medical and radiology dictation:** Start and stop microphone recording to generate editable text from spoken medical notes. The app formats MedASR punctuation and section markers.
 - **Self-hosted speech recognition:** Run inference on Apple GPU (MPS), NVIDIA GPU (CUDA), or CPU. The model runs in full precision.
-- **Browser-based notes:** Save notes with an ID and timestamps; insert new dictation at the cursor.
+- **Browser-based notes:** Save notes with an ID and timestamps; insert new dictation at the cursor. The editor supports bold, italic, underline, headings, lists, tables, links and code blocks, and pasting from ChatGPT, Claude or other AI tools (rich text or markdown) keeps its structure; and formatting is saved with the note and shown the same on every device and in shared notes.
 - **Multiple users:** An administrator creates accounts. Optional, admin-enabled sharing lets signed-in users browse and read one another's saved notes.
 - **Push-to-talk:** Hold Shift + Z in the browser, or use the downloadable Mac/Windows helper to dictate while another app is in front.
 
@@ -102,8 +102,49 @@ Each saved note receives a five-character ID and creation and update timestamps.
 
 The helper is a Python utility, not a packaged installer. It must be run on each device using the global shortcut. Its downloaded README includes a prompt for a coding assistant to help with setup.
 
+## API and browser extension
+
+The server includes a token-authenticated HTTP API, and a Chromium browser extension that uses it to dictate into any text field on any website.
+
+### Enable the API and create a token
+
+The API is on by default. The admin can turn it off under **Manage users and sharing → Enable the API and browser extension**; while off, every token request is refused. The browser extension creates its own token when you sign in. For scripts and other tools, each user can create tokens in the sidebar under **API & browser extension**: choose **Create token** and copy it immediately, because only a hash is stored and it is shown once. Tokens can be revoked at any time, and each user can hold up to 10. A token gives the same access as that user's account for the endpoints below, so treat it like a password.
+
+### Install the extension
+
+1. In MedNotes, open **API & browser extension** and click **Download browser extension**, then unzip it.
+2. In Chrome, Edge or Brave open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and choose the unzipped folder. Chrome 116 or newer is required. Firefox and Safari are not supported.
+3. Open the extension's **Settings**. Enter the **server URL** (for example `https://192.168.1.20:8765`, or `https://127.0.0.1:8765` on the server computer), then your MedNotes **username and password** and click **Sign in**. The browser asks to allow the extension to contact that one server, and the extension receives its own API token automatically. Your password is sent to your server once and is never stored. **Sign out** revokes the token on the server. If you prefer, expand **Use an API token instead** and paste a token you created in the web app.
+4. Click **Allow microphone** once.
+5. Click into any text field, press **Alt+Shift+D** (Option+Shift+D on Mac) or use the toolbar icon, speak, and press it again. The text is typed into the field. If no text field was focused, it is copied to the clipboard. Password fields are never filled. Change the shortcut at `chrome://extensions/shortcuts`.
+
+The switch in the toolbar popup turns the extension on or off; when off, it does nothing and the badge shows OFF. The server URL is configurable, so each computer can point at the server's own LAN address. The server only accepts `localhost` or an IPv4 address and its own port, as with the web app. Because the server uses a self-signed certificate, the browser must trust it: open the server URL in a normal tab once and accept the certificate, or install `local-cert.pem` as described above. The extension only asks for access to the pages you start dictation on (`activeTab`) and to the single server you configure. The token is stored in this browser's local extension storage and is not synced.
+
+Pages the browser does not allow extensions to script (such as `chrome://` pages and the Chrome Web Store) and canvas-based editors like Google Docs cannot receive typed text; the dictation is copied to the clipboard instead.
+
+### HTTP API
+
+All endpoints are under `/api/v1`, use `Authorization: Bearer <token>`, return JSON, and allow cross-origin requests with CORS. Use `-k` with curl, or trust the certificate.
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /api/v1/login` | No token needed. JSON body `username` and `password` (and optional `name`); returns a new token. Refused when the request carries a web page's `Origin`, so only extensions and non-browser clients can use it. |
+| `POST /api/v1/logout` | Revokes the token used for the request. |
+| `GET /api/v1/status` | Check the token; returns the user name and the model state. |
+| `POST /api/v1/transcribe` | Send a WAV (or other `soundfile`-readable) recording as the request body; returns `{"text": "..."}`. Responds `503` if the model is not ready or is busy. |
+| `GET /api/v1/notes` | List your notes. |
+| `GET /api/v1/notes/<id>` | Read one of your notes (plain text and sanitized HTML). |
+| `POST /api/v1/notes` | Create a note, or update one by passing `id`. JSON body: `title` and either `content_html` or `content`. |
+
+```bash
+curl -k -H "Authorization: Bearer $TOKEN" https://SERVER-IP:8765/api/v1/status
+curl -k -H "Authorization: Bearer $TOKEN" -H "Content-Type: audio/wav" --data-binary @dictation.wav https://SERVER-IP:8765/api/v1/transcribe
+```
+
 ## Security and privacy
 
+- Sign-in attempts are throttled: after 10 failed attempts from one address in 5 minutes, further attempts from that address (web app and API) are refused for a few minutes. Users sharing one address can lock each other out briefly.
+- API tokens grant access to a user's notes and to transcription. Create them only for devices you trust, revoke any that are lost, and disable the API if you do not need it.
 - Treat this as a trusted-network prototype, not an internet-facing service. There is no built-in password reset or account deletion UI.
 - The database `medasr.sqlite3` contains note text and password hashes and uses SQLite WAL. It is **not encrypted**. Protect the server account, disks and backups. Stop the server before copying the database, or use a SQLite-aware backup method that accounts for the WAL.
 - The server creates a self-signed TLS certificate, and the first visitor can create the administrator account. Restrict access during setup. Grant access only to trusted users and devices.

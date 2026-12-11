@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RDX AI MedNotes Dictation settings</title>
+<link rel="stylesheet" href="ui.css">
+<style>main{max-width:620px;margin:0 auto;padding:32px 20px 60px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px 18px 18px;margin-top:18px}ol{padding-left:20px}details{margin-top:16px}summary{cursor:pointer;font-weight:600;font-size:13px}li{margin:4px 0}#result,#micResult{min-height:20px;margin-top:10px;font-size:13px}</style>
+</head>
+<body>
+<main>
+  <h1>RDX AI MedNotes Dictation</h1>
+  <p class="hint">Dictate into any text field on any website, using your own MedNotes server.</p>
+
+  <section class="card" aria-labelledby="serverHeading">
+    <h2 id="serverHeading">Server connection</h2>
+    <label for="serverUrl">Server URL</label>
+    <input id="serverUrl" type="url" placeholder="https://192.168.1.20:8765" autocomplete="off" spellcheck="false">
+    <p class="hint">Use the address your server is reachable at: <code>https://127.0.0.1:8765</code> on the server computer itself, or its LAN IP address from other computers. The server accepts <code>localhost</code> or an IPv4 address and the port it runs on (8765 unless you changed it).</p>
+
+    <div id="signedOut">
+      <form id="loginForm">
+        <label for="username">Username</label>
+        <input id="username" type="text" autocomplete="username" spellcheck="false">
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password">
+        <p class="hint">Use your MedNotes login. Your password is sent to your server once to get a token, and is never stored by the extension.</p>
+        <div class="row"><button class="primary" id="signIn" type="submit">Sign in</button></div>
+      </form>
+      <details>
+        <summary>Use an API token instead</summary>
+        <label for="token">API token</label>
+        <input id="token" type="password" placeholder="mna_…" autocomplete="off" spellcheck="false">
+        <p class="hint">Create one in MedNotes under <b>API &amp; browser extension</b>.</p>
+        <div class="row"><button id="saveToken" type="button">Save token</button><button id="showToken" type="button" aria-pressed="false">Show token</button></div>
+      </details>
+    </div>
+
+    <div id="signedIn" hidden>
+      <p><b id="who"></b></p>
+      <div class="row"><button id="test" type="button">Test connection</button><button id="signOut" type="button">Sign out</button></div>
+    </div>
+    <p id="result" role="status" aria-live="polite"></p>
+  </section>
+
+  <section class="card" aria-labelledby="micHeading">
+    <h2 id="micHeading">Microphone</h2>
+    <p class="hint">The extension needs permission to use your microphone. Allow it once here.</p>
+    <div class="row"><button id="mic">Allow microphone</button></div>
+    <p id="micResult" role="status" aria-live="polite"></p>
+  </section>
+
+  <section class="card" aria-labelledby="useHeading">
+    <h2 id="useHeading">Using it</h2>
+    <ol>
+      <li>Click into a text field on any page.</li>
+      <li>Press <kbd id="shortcut">the shortcut</kbd> (or use the toolbar icon), speak, then press it again.</li>
+      <li>The transcription is typed into the field. If no field was selected, it is copied to your clipboard.</li>
+    </ol>
+    <p class="hint">Change the shortcut at <code>chrome://extensions/shortcuts</code>. Use the switch in the toolbar popup to turn the extension on or off.</p>
+    <p class="hint">If the connection test fails with a certificate error, open your server URL in a normal tab once and accept the certificate, or install the server's <code>local-cert.pem</code> as trusted on this computer.</p>
+  </section>
+</main>
+<script src="options.js"></script>
+</body>
+</html>

@@ -4,6 +4,7 @@ import argparse
 import datetime
 import hashlib
 import hmac
+import html
 import io
 import ipaddress
 import json
@@ -18,6 +19,7 @@ import subprocess
 import threading
 import time
 import zipfile
+from html.parser import HTMLParser
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,6 +37,32 @@ sessions = {}
 session_lock = threading.Lock()
 pairings = {}
 pairing_lock = threading.Lock()
+login_failures = {}
+login_lock = threading.Lock()
+LOGIN_WINDOW, LOGIN_MAX_FAILURES = 300, 10
+
+
+def login_throttled(client):
+    """True when this client address has failed to sign in too many times recently."""
+    now = time.time()
+    with login_lock:
+        recent = [t for t in login_failures.get(client, []) if now - t < LOGIN_WINDOW]
+        login_failures[client] = recent
+        return len(recent) >= LOGIN_MAX_FAILURES
+
+
+def login_failed(client):
+    with login_lock:
+        login_failures.setdefault(client, []).append(time.time())
+
+
+def new_api_token(db, user_id, name):
+    """Create an API token for a user. Must run inside a BEGIN IMMEDIATE transaction."""
+    if db.execute('SELECT COUNT(*) FROM api_tokens WHERE user_id=?', (user_id,)).fetchone()[0] >= 10:
+        raise ValueError('You have 10 API tokens already. Revoke one in the MedNotes web app first.')
+    token = 'mna_' + secrets.token_urlsafe(32)
+    token_id = db.execute('INSERT INTO api_tokens (user_id,name,token_hash) VALUES (?,?,?)', (user_id, name, hashlib.sha256(token.encode()).hexdigest())).lastrowid
+    return token_id, token
 
 
 def recognize_audio(audio_bytes):
@@ -73,6 +101,123 @@ def format_transcript(text):
     return text.strip()
 
 
+RICH_TAGS = {'b', 'strong', 'i', 'em', 'u', 's', 'strike', 'del', 'br', 'p', 'div', 'ul', 'ol', 'li',
+             'h1', 'h2', 'h3', 'blockquote', 'hr', 'a', 'pre', 'code',
+             'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td'}
+RICH_ALIASES = {'strong': 'b', 'em': 'i', 'strike': 's', 'del': 's'}
+RICH_BLOCKS = {'p', 'div', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'blockquote', 'hr', 'pre', 'table', 'tr'}
+RICH_CELLS = {'th', 'td'}
+
+
+def safe_href(value):
+    value = (value or '').strip()
+    if re.search(r'[\x00-\x20\x7f]', value) or len(value) > 2000:
+        return None
+    return value if re.match(r'(?i)(https?://|mailto:)\S+$', value) else None
+RICH_DROP = {'script', 'style', 'template', 'noscript', 'iframe', 'object', 'embed', 'head', 'title', 'textarea'}
+
+
+class RichSanitizer(HTMLParser):
+    """Whitelist sanitizer for note formatting: keeps a few tags, strips every attribute."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.plain, self.stack, self.skip = [], [], [], 0
+
+    def newline(self):
+        if self.plain and not ''.join(self.plain[-2:]).endswith('\n'):
+            self.plain.append('\n')
+
+    def handle_starttag(self, tag, attrs):
+        if tag in RICH_DROP:
+            self.skip += 1
+            return
+        if self.skip or tag not in RICH_TAGS:
+            return
+        tag = RICH_ALIASES.get(tag, tag)
+        if tag == 'a':
+            href = safe_href(dict(attrs).get('href'))
+            if not href:
+                return  # keep the link text, drop the link
+            self.out.append(f'<a href="{html.escape(href, quote=True)}">')
+            self.stack.append('a')
+            return
+        if tag in RICH_CELLS and self.plain and not self.plain[-1].endswith('\n'):
+            self.plain.append('\t')
+        if tag in ('br', 'hr'):
+            self.out.append(f'<{tag}>')
+            self.plain.append('\n')
+            return
+        if tag in RICH_BLOCKS:
+            self.newline()
+        self.out.append(f'<{tag}>')
+        self.stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        if tag in ('br', 'hr'):
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if tag in RICH_DROP:
+            self.skip = max(0, self.skip - 1)
+            return
+        if self.skip or tag not in RICH_TAGS:
+            return
+        tag = RICH_ALIASES.get(tag, tag)
+        if tag not in self.stack:
+            return
+        while self.stack:
+            top = self.stack.pop()
+            self.out.append(f'</{top}>')
+            if top in RICH_BLOCKS:
+                self.newline()
+            if top == tag:
+                break
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        self.out.append(html.escape(data, quote=False))
+        self.plain.append(data)
+
+    def result(self):
+        while self.stack:
+            self.out.append(f'</{self.stack.pop()}>')
+        return ''.join(self.out), ''.join(self.plain).replace('\xa0', ' ').strip('\n')
+
+
+def sanitize_rich(markup):
+    parser = RichSanitizer()
+    parser.feed(markup)
+    parser.close()
+    return parser.result()
+
+
+def save_note(user, data):
+    """Create or update a note for `user`; shared by the web UI and the token API."""
+    title, content, note_id = data.get('title'), data.get('content'), data.get('id')
+    content_html = data.get('content_html')
+    if content_html is not None:
+        if not isinstance(content_html, str) or len(content_html) > 1000000:
+            raise ValueError('Invalid note title or text.')
+        # Never trust client markup: re-sanitize, and derive the plain text from it.
+        content_html, content = sanitize_rich(content_html)
+    if not isinstance(title, str) or len(title.strip()) > 200 or not isinstance(content, str) or len(content) > 1000000:
+        raise ValueError('Invalid note title or text.')
+    title = title.strip() or 'Untitled note'
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if note_id is None:
+            note_id = db.execute('INSERT INTO notes (user_id,title,content,content_html,public_id) VALUES (?,?,?,?,?)', (user['id'], title, content, content_html, new_note_id(db))).lastrowid
+        elif type(note_id) is int:
+            result = db.execute('UPDATE notes SET title=?,content=?,content_html=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?', (title, content, content_html, note_id, user['id']))
+            if not result.rowcount:
+                return None
+        else:
+            raise ValueError('Invalid note ID.')
+        return dict(db.execute('SELECT id, public_id, title, created_at, updated_at FROM notes WHERE id=? AND user_id=?', (note_id, user['id'])).fetchone())
+
+
 def connect():
     db = sqlite3.connect(DB, timeout=15)
     db.row_factory = sqlite3.Row
@@ -102,11 +247,20 @@ def init_db():
           CREATE INDEX IF NOT EXISTS notes_user_updated ON notes(user_id, updated_at DESC);
           CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
           INSERT OR IGNORE INTO app_settings (key, value) VALUES ('note_sharing', '0');
+          INSERT OR IGNORE INTO app_settings (key, value) VALUES ('api_enabled', '1');
+          CREATE TABLE IF NOT EXISTS api_tokens (
+            id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, last_used_at TEXT
+          );
         ''')
         # Serialize migration and ID assignment across simultaneous starts.
         db.execute('BEGIN IMMEDIATE')
         if 'public_id' not in {row['name'] for row in db.execute('PRAGMA table_info(notes)')}:
             db.execute('ALTER TABLE notes ADD COLUMN public_id TEXT')
+        if 'content_html' not in {row['name'] for row in db.execute('PRAGMA table_info(notes)')}:
+            # NULL for notes saved before rich text existed; those render as plain text.
+            db.execute('ALTER TABLE notes ADD COLUMN content_html TEXT')
         db.execute('CREATE UNIQUE INDEX IF NOT EXISTS notes_public_id ON notes(public_id)')
         for row in db.execute('SELECT id FROM notes WHERE public_id IS NULL').fetchall():
             db.execute('UPDATE notes SET public_id=? WHERE id=?', (new_note_id(db), row['id']))
@@ -148,6 +302,8 @@ def load_model(device):
 
 
 class Handler(BaseHTTPRequestHandler):
+    cors = False  # set for /api/v1 requests, which use bearer tokens rather than cookies
+
     def send_data(self, code, data, content_type, cookie=None, disposition=None):
         self.send_response(code)
         self.send_header('Content-Type', content_type)
@@ -156,6 +312,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        if self.cors:
+            self.send_header('Access-Control-Allow-Origin', '*')
         if cookie is not None:
             self.send_header('Set-Cookie', cookie)
         if disposition is not None:
@@ -228,11 +386,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(403, {'error': 'Invalid host.'})
         if self.path == '/':
             return self.send_data(200, (ROOT / 'web' / 'index.html').read_bytes(), 'text/html; charset=utf-8')
+        if self.path.startswith('/api/v1/'):
+            return self.api_v1('GET')
         if self.path == '/api/session':
             with connect() as db:
                 setup = db.execute('SELECT 1 FROM users LIMIT 1').fetchone() is None
                 sharing = db.execute("SELECT value FROM app_settings WHERE key='note_sharing'").fetchone()[0] == '1'
-            return self.json(200, {'setup_required': setup, 'user': self.user(), 'sharing_enabled': sharing})
+                api = db.execute("SELECT value FROM app_settings WHERE key='api_enabled'").fetchone()[0] == '1'
+            return self.json(200, {'setup_required': setup, 'user': self.user(), 'sharing_enabled': sharing, 'api_enabled': api})
         user = self.user()
         if not user:
             return self.json(401, {'error': 'Please sign in.'})
@@ -242,6 +403,18 @@ class Handler(BaseHTTPRequestHandler):
                 for name in ('helper.py', 'requirements.txt', 'Start-Mac.command', 'Start-Windows.bat', 'README.txt'):
                     archive.write(ROOT / 'desktop-helper' / name, 'RDX-AI-MedNotes-Helper/' + name)
             return self.send_data(200, buffer.getvalue(), 'application/zip', disposition='attachment; filename="RDX-AI-MedNotes-Helper.zip"')
+        if self.path == '/api/extension/download':
+            buffer = io.BytesIO()
+            base = ROOT / 'browser-extension'
+            with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                for path in sorted(base.rglob('*')):
+                    if path.is_file() and not any(part.startswith('.') for part in path.relative_to(base).parts):
+                        archive.write(path, 'RDX-AI-MedNotes-Extension/' + path.relative_to(base).as_posix())
+            return self.send_data(200, buffer.getvalue(), 'application/zip', disposition='attachment; filename="RDX-AI-MedNotes-Extension.zip"')
+        if self.path == '/api/tokens':
+            with connect() as db:
+                tokens = [dict(row) for row in db.execute('SELECT id, name, created_at, last_used_at FROM api_tokens WHERE user_id=? ORDER BY id DESC', (user['id'],))]
+            return self.json(200, {'tokens': tokens})
         if self.path == '/api/status':
             return self.json(200, state.copy())
         if self.path == '/api/notes':
@@ -254,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self.json(404, {'error': 'Note not found.'})
             with connect() as db:
-                note = db.execute('SELECT id, public_id, title, content, created_at, updated_at FROM notes WHERE id=? AND user_id=?', (note_id, user['id'])).fetchone()
+                note = db.execute('SELECT id, public_id, title, content, content_html, created_at, updated_at FROM notes WHERE id=? AND user_id=?', (note_id, user['id'])).fetchone()
             return self.json(200, dict(note)) if note else self.json(404, {'error': 'Note not found.'})
         if self.path == '/api/users' and user['is_admin']:
             with connect() as db:
@@ -262,7 +435,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, {'users': users})
         return self.json(404, {'error': 'Not found.'})
 
+    def do_OPTIONS(self):
+        # CORS preflight for the token API only; the cookie-based web app is same-origin.
+        if not self.valid_host() or not self.path.startswith('/api/v1/'):
+            return self.json(403, {'error': 'Invalid request.'})
+        self.send_response(204)
+        for name, value in (('Access-Control-Allow-Origin', '*'), ('Access-Control-Allow-Methods', 'GET, POST, OPTIONS'),
+                            ('Access-Control-Allow-Headers', 'Authorization, Content-Type'), ('Access-Control-Allow-Private-Network', 'true'),
+                            ('Access-Control-Max-Age', '600'), ('Content-Length', '0')):
+            self.send_header(name, value)
+        self.end_headers()
+
     def do_POST(self):
+        if self.path.startswith('/api/v1/'):
+            if not self.valid_host():
+                return self.json(403, {'error': 'Invalid host.'})
+            try:
+                return self.api_v1('POST')
+            except ValueError as exc:
+                self.cors = True
+                return self.json(400, {'error': str(exc)})
+            except Exception as exc:
+                print(f'API request failed: {exc}', flush=True)
+                self.cors = True
+                return self.json(500, {'error': 'The request failed. Check the server Terminal for details.'})
         if self.path == '/api/helper/transcribe':
             if not self.valid_host() or self.headers.get('Origin'):
                 return self.json(403, {'error': 'Invalid helper request.'})
@@ -294,8 +490,11 @@ class Handler(BaseHTTPRequestHandler):
                     cursor = db.execute('INSERT INTO users (username,password_hash,is_admin) VALUES (?,?,1)', (username, password_hash(password)))
                     user_id = cursor.lastrowid
                 else:
+                    if login_throttled(self.client_address[0]):
+                        return self.json(429, {'error': 'Too many failed sign-in attempts. Wait a few minutes and try again.'})
                     user = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
                     if not user or not check_password(password, user['password_hash']):
+                        login_failed(self.client_address[0])
                         return self.json(401, {'error': 'Incorrect username or password.'})
                     user_id = user['id']
             token = secrets.token_urlsafe(32)
@@ -313,6 +512,31 @@ class Handler(BaseHTTPRequestHandler):
                 for key in [k for k, p in pairings.items() if p['session'] == cookies['medasr_session'].value]:
                     del pairings[key]
             return self.json(200, {'ok': True}, 'medasr_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0')
+        if self.path == '/api/tokens/create':
+            name = self.read_json().get('name')
+            name = 'Browser extension' if name is None else name
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 64:
+                raise ValueError('Token name must contain 1–64 characters.')
+            with connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                token_id, token = new_api_token(db, user['id'], name.strip())
+            return self.json(200, {'id': token_id, 'name': name.strip(), 'token': token})
+        if self.path == '/api/tokens/revoke':
+            token_id = self.read_json().get('id')
+            if type(token_id) is not int:
+                raise ValueError('Invalid token ID.')
+            with connect() as db:
+                deleted = db.execute('DELETE FROM api_tokens WHERE id=? AND user_id=?', (token_id, user['id'])).rowcount
+            return self.json(200, {'ok': True}) if deleted else self.json(404, {'error': 'Token not found.'})
+        if self.path == '/api/admin/api':
+            if not user['is_admin']:
+                return self.json(403, {'error': 'Admin access required.'})
+            enabled = self.read_json().get('enabled')
+            if type(enabled) is not bool:
+                raise ValueError('Invalid setting.')
+            with connect() as db:
+                db.execute("UPDATE app_settings SET value=? WHERE key='api_enabled'", ('1' if enabled else '0',))
+            return self.json(200, {'api_enabled': enabled})
         if self.path == '/api/pair':
             cookies = SimpleCookie(self.headers.get('Cookie', ''))
             session_token = cookies['medasr_session'].value
@@ -382,26 +606,11 @@ class Handler(BaseHTTPRequestHandler):
                 public_id = data.get('public_id')
                 if not isinstance(public_id, str) or not re.fullmatch(r'[A-Z0-9]{5}', public_id.strip().upper()):
                     raise ValueError('Enter a five-character note ID.')
-                note = db.execute('SELECT n.public_id, n.title, n.content, n.created_at, n.updated_at, u.username FROM notes n JOIN users u ON u.id=n.user_id WHERE n.public_id=? AND n.user_id != ?', (public_id.strip().upper(), user['id'])).fetchone()
+                note = db.execute('SELECT n.public_id, n.title, n.content, n.content_html, n.created_at, n.updated_at, u.username FROM notes n JOIN users u ON u.id=n.user_id WHERE n.public_id=? AND n.user_id != ?', (public_id.strip().upper(), user['id'])).fetchone()
                 return self.json(200, dict(note)) if note else self.json(404, {'error': 'Note not found.'})
         if self.path == '/api/notes/save':
-            data = self.read_json()
-            title, content, note_id = data.get('title'), data.get('content'), data.get('id')
-            if not isinstance(title, str) or len(title.strip()) > 200 or not isinstance(content, str) or len(content) > 1000000:
-                raise ValueError('Invalid note title or text.')
-            title = title.strip() or 'Untitled note'
-            with connect() as db:
-                db.execute('BEGIN IMMEDIATE')
-                if note_id is None:
-                    note_id = db.execute('INSERT INTO notes (user_id,title,content,public_id) VALUES (?,?,?,?)', (user['id'], title, content, new_note_id(db))).lastrowid
-                elif type(note_id) is int:
-                    result = db.execute('UPDATE notes SET title=?,content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?', (title, content, note_id, user['id']))
-                    if not result.rowcount:
-                        return self.json(404, {'error': 'Note not found.'})
-                else:
-                    raise ValueError('Invalid note ID.')
-                note = dict(db.execute('SELECT id, public_id, title, created_at, updated_at FROM notes WHERE id=? AND user_id=?', (note_id, user['id'])).fetchone())
-            return self.json(200, note)
+            note = save_note(user, self.read_json())
+            return self.json(200, note) if note else self.json(404, {'error': 'Note not found.'})
         if self.path == '/api/notes/delete':
             note_id = self.read_json().get('id')
             if type(note_id) is not int:
@@ -415,6 +624,84 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, {'text': recognize_audio(audio_bytes)})
             except RuntimeError as exc:
                 return self.json(503, {'error': str(exc)})
+        return self.json(404, {'error': 'Not found.'})
+
+    def bearer_user(self):
+        auth = self.headers.get('Authorization', '')
+        if not auth.startswith('Bearer '):
+            return None
+        digest = hashlib.sha256(auth[7:].strip().encode()).hexdigest()
+        with connect() as db:
+            row = db.execute('SELECT t.id AS token_id, u.id, u.username, u.is_admin FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?', (digest,)).fetchone()
+            if not row:
+                return None
+            db.execute("UPDATE api_tokens SET last_used_at=CURRENT_TIMESTAMP WHERE id=? AND (last_used_at IS NULL OR last_used_at < datetime('now','-60 seconds'))", (row['token_id'],))
+        return {'id': row['id'], 'username': row['username'], 'is_admin': row['is_admin']}
+
+    def api_login(self):
+        """Exchange a username and password for an API token (used by the browser extension)."""
+        # Browsers always label cross-site requests with the page's Origin, so a website cannot use this
+        # endpoint to guess passwords. Extensions and non-browser clients are allowed.
+        origin = self.headers.get('Origin', '')
+        if origin and not origin.startswith(('chrome-extension://', 'moz-extension://', 'safari-web-extension://')):
+            return self.json(403, {'error': 'Sign-in from a web page is not allowed.'})
+        client = self.client_address[0]
+        if login_throttled(client):
+            return self.json(429, {'error': 'Too many failed sign-in attempts. Wait a few minutes and try again.'})
+        data = self.read_json()
+        username, password = self.credentials(data)
+        name = data.get('name', 'Browser extension')
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 64:
+            raise ValueError('Token name must contain 1–64 characters.')
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            user = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+            if not user or not check_password(password, user['password_hash']):
+                login_failed(client)
+                return self.json(401, {'error': 'Incorrect username or password.'})
+            token_id, token = new_api_token(db, user['id'], name.strip())
+        return self.json(200, {'token': token, 'id': token_id, 'username': user['username']})
+
+    def api_v1(self, method):
+        """Token-authenticated JSON API for other clients, such as the browser extension."""
+        self.cors = True
+        with connect() as db:
+            enabled = db.execute("SELECT value FROM app_settings WHERE key='api_enabled'").fetchone()[0] == '1'
+        if not enabled:
+            return self.json(503, {'error': 'The API is disabled by the administrator.'})
+        route = self.path.split('?', 1)[0].removeprefix('/api/v1').rstrip('/')
+        if method == 'POST' and route == '/login':
+            return self.api_login()
+        user = self.bearer_user()
+        if not user:
+            return self.json(401, {'error': 'Invalid or missing API token.'})
+        if method == 'GET':
+            if route == '/status':
+                return self.json(200, {'ok': True, 'api_version': 1, 'user': user['username'], 'model': state.copy()})
+            if route == '/notes':
+                with connect() as db:
+                    notes = [dict(row) for row in db.execute('SELECT id, public_id, title, created_at, updated_at FROM notes WHERE user_id=? ORDER BY updated_at DESC, id DESC', (user['id'],))]
+                return self.json(200, {'notes': notes})
+            match = re.fullmatch(r'/notes/(\d+)', route)
+            if match:
+                with connect() as db:
+                    note = db.execute('SELECT id, public_id, title, content, content_html, created_at, updated_at FROM notes WHERE id=? AND user_id=?', (int(match.group(1)), user['id'])).fetchone()
+                return self.json(200, dict(note)) if note else self.json(404, {'error': 'Note not found.'})
+        elif method == 'POST':
+            if route == '/logout':
+                token = self.headers.get('Authorization', '')[7:].strip()
+                with connect() as db:
+                    db.execute('DELETE FROM api_tokens WHERE token_hash=?', (hashlib.sha256(token.encode()).hexdigest(),))
+                return self.json(200, {'ok': True})
+            if route == '/transcribe':
+                audio_bytes = self.read_body(MAX_AUDIO)
+                try:
+                    return self.json(200, {'text': recognize_audio(audio_bytes)})
+                except RuntimeError as exc:
+                    return self.json(503, {'error': str(exc)})
+            if route == '/notes':
+                note = save_note(user, self.read_json())
+                return self.json(200, note) if note else self.json(404, {'error': 'Note not found.'})
         return self.json(404, {'error': 'Not found.'})
 
     def helper_transcribe(self):
