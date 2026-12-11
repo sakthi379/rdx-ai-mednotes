@@ -1,5 +1,5 @@
-// Offscreen document: records the microphone, uploads the audio to the server and copies text to the
-// clipboard. A service worker cannot do any of this itself.
+// Offscreen document: records the microphone and uploads the audio to the server. A service worker
+// cannot do either itself.
 const MAX_SECONDS = 300;
 let stream = null, context = null, chunks = [], samples = 0, limitTimer = null;
 
@@ -64,16 +64,6 @@ async function stopAndTranscribe({ url, token }) {
   return { text: (body.text || '').trim() };
 }
 
-function copyText(text) {
-  const box = document.createElement('textarea');
-  box.value = text;
-  document.body.appendChild(box);
-  box.select();
-  const ok = document.execCommand('copy');
-  box.remove();
-  return ok;
-}
-
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.target !== 'offscreen') return;
   (async () => {
@@ -81,7 +71,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message.type === 'rec-start') { await startRecording(); sendResponse({ ok: true }); }
       else if (message.type === 'rec-stop') sendResponse({ ok: true, ...(await stopAndTranscribe(message)) });
       else if (message.type === 'rec-cancel') { cleanup(); sendResponse({ ok: true }); }
-      else if (message.type === 'copy') sendResponse({ ok: copyText(message.text) });
     } catch (error) {
       cleanup();
       sendResponse({ ok: false, error: error.message, name: error.name, code: error.code, status: error.status });

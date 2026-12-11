@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MedNotes Dictation</title>
+<link rel="stylesheet" href="ui.css">
+<style>
+html,body{height:100%}
+body{display:flex;flex-direction:column;gap:10px;padding:12px;overflow:hidden}
+.top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+h1{font-size:15px;margin:0}
+.server{font-size:12px;color:var(--muted);overflow-wrap:anywhere;margin:0}
+#status{font-size:12px;min-height:34px;margin:0;line-height:1.45}
+.head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-top:2px}
+.head label{margin:0}
+#count{font-size:12px;color:var(--muted)}
+#transcript{flex:1;min-height:140px;width:100%;resize:none;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit;font-size:14px;line-height:1.55;white-space:pre-wrap}
+#transcript:focus{outline:2px solid var(--accent);outline-offset:1px}
+.actions{display:flex;gap:8px}
+.actions button{flex:1}
+button.danger{border-color:#d63c3c;color:#d63c3c}
+button.danger.armed{background:#d63c3c;color:#fff}
+footer{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:2px}
+footer p{margin:0}
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>MedNotes Dictation</h1>
+  <label class="switch" title="Turn the extension on or off">
+    <input type="checkbox" id="enabled" role="switch" aria-label="Enable extension">
+    <span class="slider"></span>
+  </label>
+</div>
+<p class="server" id="server">Not signed in yet.</p>
+<button class="primary" id="toggle">Start dictation</button>
+<p id="status" role="status" aria-live="polite"></p>
+
+<div class="head">
+  <label for="transcript">Transcript</label>
+  <span id="count"></span>
+</div>
+<textarea id="transcript" spellcheck="true" placeholder="Each dictation you finish is added here on its own line. You can edit this text. It is kept until you discard it."></textarea>
+<div class="actions">
+  <button id="copyAll">Copy all</button>
+  <button id="discardAll" class="danger">Discard all</button>
+</div>
+
+<footer>
+  <p id="shortcut"></p>
+  <p>Left-click the toolbar icon to start or stop. <a href="#" id="settings">Settings</a></p>
+</footer>
+<script src="sidepanel.js"></script>
+</body>
+</html>

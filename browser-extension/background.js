@@ -1,7 +1,7 @@
 // Service worker: owns the dictation state machine.
 //   idle -> recording -> transcribing -> idle
 // Recording and uploading happen in the offscreen document; this worker coordinates, inserts the text
-// into the page the user was in, and falls back to the clipboard when it cannot.
+// into the page the user was in, and keeps every transcription in one persistent, editable log.
 const DEFAULTS = { enabled: true, serverUrl: '', token: '' };
 const settings = async () => ({ ...DEFAULTS, ...(await chrome.storage.local.get(DEFAULTS)) });
 
@@ -24,6 +24,19 @@ async function updateBadge(state) {
   else if (state.error) { text = '!'; color = '#b45309'; }
   await chrome.action.setBadgeText({ text });
   await chrome.action.setBadgeBackgroundColor({ color });
+  await updateTitle(state, enabled);
+}
+
+// The hover text tells the user what a click does, including the current keyboard shortcut.
+async function updateTitle(state, enabled) {
+  const shortcut = (await chrome.commands.getAll()).find(c => c.name === 'toggle-dictation')?.shortcut;
+  const keys = shortcut ? ' (' + shortcut + ')' : '';
+  let title;
+  if (!enabled) title = 'RDX AI MedNotes Dictation is off\nRight-click to turn it on';
+  else if (state.phase === 'recording') title = 'Recording…\nClick' + (shortcut ? ' or press ' + shortcut : '') + ' to stop and transcribe';
+  else if (state.phase === 'transcribing') title = 'Transcribing…';
+  else title = 'RDX AI MedNotes Dictation\nClick to start/stop' + keys + '\nRight-click for transcripts and settings' + (shortcut ? '' : '\nNo keyboard shortcut set (chrome://extensions/shortcuts)');
+  await chrome.action.setTitle({ title });
 }
 
 // ---- helpers ------------------------------------------------------------------------------------
@@ -36,8 +49,8 @@ async function ensureOffscreen() {
   if (existing.length) return;
   await chrome.offscreen.createDocument({
     url: 'offscreen.html',
-    reasons: ['USER_MEDIA', 'CLIPBOARD'],
-    justification: 'Record dictation from the microphone and copy transcribed text to the clipboard.'
+    reasons: ['USER_MEDIA'],
+    justification: 'Record dictation from the microphone.'
   });
 }
 const offscreen = async message => { await ensureOffscreen(); return chrome.runtime.sendMessage({ target: 'offscreen', ...message }); };
@@ -89,40 +102,52 @@ function pageInsertText(text) {
   return true;
 }
 
-// Fallback when the offscreen document cannot reach the clipboard: copy from the page the user is in.
-async function pageCopyText(text) {
-  try { await navigator.clipboard.writeText(text); return true; } catch (error) { /* fall through */ }
-  const box = document.createElement('textarea');
-  box.value = text;
-  box.style.cssText = 'position:fixed;opacity:0;left:-9999px';
-  document.body.appendChild(box);
-  box.select();
-  const ok = document.execCommand('copy');
-  box.remove();
-  return ok;
-}
-
-function pageToast(message, kind) {
+// Two layouts. Status toasts (recording, transcribing, errors) are a headline pill. A "text" toast shows
+// what was heard as the main content, with `message` as a small, subtle line underneath. `ms` is how long
+// to keep it (0 = until replaced); hovering pauses the countdown and clicking dismisses it.
+function pageToast(message, kind, detail, ms) {
   const ID = '__mednotes_toast';
   document.getElementById(ID)?.remove();
-  if (!message) return;
+  if (!message && !detail) return;
   const host = document.createElement('div');
   host.id = ID;
   host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;right:16px;bottom:16px;';
   const root = host.attachShadow({ mode: 'closed' });
   const colors = { rec: '#d63c3c', busy: '#2563eb', ok: '#15803d', err: '#b45309' };
-  const pill = document.createElement('div');
-  pill.setAttribute('role', 'status');
-  pill.textContent = message;
-  pill.style.cssText = 'font:600 13px/1.4 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#fff;padding:9px 14px;border-radius:999px;box-shadow:0 6px 24px rgba(0,0,0,.3);max-width:340px;background:' + (colors[kind] || '#334155');
-  root.appendChild(pill);
+  const accents = { 'text-ok': '#22c55e', 'text-info': '#60a5fa', 'text-err': '#f59e0b' };
+  const card = document.createElement('div');
+  card.setAttribute('role', 'status');
+  const font = 'font:13px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#fff;box-shadow:0 6px 24px rgba(0,0,0,.3);max-width:360px;cursor:pointer;';
+  if (detail) {
+    card.style.cssText = font + 'padding:10px 14px;border-radius:12px;background:#1e293b;border-left:4px solid ' + (accents[kind] || '#60a5fa');
+    const body = document.createElement('div');
+    body.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto';
+    body.textContent = detail;
+    card.appendChild(body);
+    if (message) {
+      const note = document.createElement('div');
+      note.style.cssText = 'margin-top:5px;font-size:11px;opacity:.7';
+      note.textContent = message;
+      card.appendChild(note);
+    }
+  } else {
+    card.style.cssText = font + 'font-weight:600;padding:9px 14px;border-radius:999px;background:' + (colors[kind] || '#334155');
+    card.textContent = message;
+  }
+  root.appendChild(card);
   document.documentElement.appendChild(host);
-  if (kind === 'ok' || kind === 'err') setTimeout(() => host.remove(), kind === 'err' ? 6000 : 3000);
+  let timer = null;
+  const start = () => { if (ms > 0) timer = setTimeout(() => host.remove(), ms); };
+  card.addEventListener('mouseenter', () => clearTimeout(timer));
+  card.addEventListener('mouseleave', start);
+  card.addEventListener('click', () => { clearTimeout(timer); host.remove(); });
+  start();
 }
 
-async function toast(state, message, kind) {
+async function toast(state, message, kind, detail, ms) {
   if (state.tabId == null) return;
-  try { await chrome.scripting.executeScript({ target: { tabId: state.tabId, frameIds: [0] }, func: pageToast, args: [message, kind] }); } catch (error) { /* page not scriptable */ }
+  const duration = ms ?? (kind === 'ok' ? 3000 : kind === 'err' ? 6000 : 0);
+  try { await chrome.scripting.executeScript({ target: { tabId: state.tabId, frameIds: [0] }, func: pageToast, args: [message, kind, detail || '', duration] }); } catch (error) { /* page not scriptable */ }
 }
 
 // ---- dictation flow -----------------------------------------------------------------------------
@@ -183,7 +208,9 @@ async function stopDictation() {
     const idle = await setState({ phase: 'idle', message: 'No speech was recognized.', error: false });
     return toast(idle, 'No speech was recognized.', 'err');
   }
-  const idle = await setState({ phase: 'idle', message: 'Inserted: ' + reply.text.slice(0, 80), error: false });
+  // Every dictation goes into the transcript log first, so nothing is lost if the page cannot take it.
+  let logged = true;
+  try { await appendTranscript(reply.text); } catch (error) { logged = false; }
   let inserted = false;
   if (state.tabId != null && state.frameId != null) {
     try {
@@ -191,17 +218,13 @@ async function stopDictation() {
       inserted = !!(result && result.result);
     } catch (error) { /* tab navigated or closed */ }
   }
-  if (inserted) return toast(idle, '✓ Dictation added', 'ok');
-  let copied = await offscreen({ type: 'copy', text: reply.text });
-  if (!(copied && copied.ok) && state.tabId != null) {
-    try {
-      const [result] = await chrome.scripting.executeScript({ target: { tabId: state.tabId, frameIds: [0] }, func: pageCopyText, args: [reply.text] });
-      copied = { ok: !!(result && result.result) };
-    } catch (error) { /* tab navigated or closed */ }
-  }
-  const note = copied && copied.ok ? 'No text field was focused, so the dictation was copied to your clipboard.' : 'Could not insert the text: ' + reply.text.slice(0, 120);
-  await setState({ message: note });
-  await toast(idle, note, 'err');
+  const excerpt = reply.text.length > 120 ? reply.text.slice(0, 120) + '…' : reply.text;
+  const saved = logged ? 'saved to transcript' : 'transcript full, not saved';
+  const note = inserted ? 'Added to the field · ' + saved : 'No text field focused · ' + saved;
+  const idle = await setState({ phase: 'idle', message: note + ': “' + excerpt + '”', error: !logged });
+  // Show what was heard for every dictation, for long enough to read it. The field note stays subtle.
+  const shown = reply.text.length > 600 ? reply.text.slice(0, 600) + '…' : reply.text;
+  await toast(idle, note, !logged ? 'text-err' : inserted ? 'text-ok' : 'text-info', shown, Math.min(15000, 4000 + reply.text.length * 30));
 }
 
 async function toggle(tab) {
@@ -219,15 +242,62 @@ async function cancel(message) {
   await setState({ phase: 'idle', message: message || '', error: false });
 }
 
+// ---- transcript log -------------------------------------------------------------------------------
+// One editable text; each dictation is its own line. All writes go through this queue so a dictation
+// finishing while the side panel is saving an edit cannot overwrite the other.
+let transcriptQueue = Promise.resolve();
+const serial = job => { const run = transcriptQueue.then(job, job); transcriptQueue = run.catch(() => {}); return run; };
+const readTranscript = async () => (await chrome.storage.local.get({ transcript: '' })).transcript;
+
+const appendTranscript = text => serial(async () => {
+  const current = await readTranscript();
+  const next = (current && !current.endsWith('\n') ? current + '\n' : current) + text;
+  await chrome.storage.local.set({ transcript: next });
+  return next;
+});
+
+// `base` is the text the panel last saw. If dictation was appended since, keep it after the user's edit.
+const editTranscript = (value, base) => serial(async () => {
+  const current = await readTranscript();
+  const next = current !== base && current.startsWith(base) ? value + current.slice(base.length) : value;
+  await chrome.storage.local.set({ transcript: next });
+  return next;
+});
+
+const clearTranscript = () => serial(() => chrome.storage.local.set({ transcript: '' }));
+
+// ---- toolbar icon and right-click menu ----------------------------------------------------------
+function createMenus() {
+  chrome.contextMenus.removeAll(async () => {
+    const { enabled } = await settings();
+    chrome.contextMenus.create({ id: 'panel', title: 'Transcripts and controls…', contexts: ['action'] });
+    chrome.contextMenus.create({ id: 'enabled', type: 'checkbox', checked: enabled, title: 'Extension enabled', contexts: ['action'] });
+    chrome.contextMenus.create({ id: 'settings', title: 'Settings…', contexts: ['action'] });
+  });
+}
+
+chrome.action.onClicked.addListener(tab => { toggle(tab).catch(error => fail(String(error.message || error), tab?.id)); });
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === 'panel') {
+    // Must be called directly from the click so the browser treats it as a user gesture.
+    const windowId = tab?.windowId;
+    (windowId != null ? chrome.sidePanel.open({ windowId }) : chrome.windows.getLastFocused().then(w => chrome.sidePanel.open({ windowId: w.id }))).catch(() => chrome.runtime.openOptionsPage());
+  } else if (info.menuItemId === 'enabled') chrome.storage.local.set({ enabled: !!info.checked });
+  else if (info.menuItemId === 'settings') chrome.runtime.openOptionsPage();
+});
+
 // ---- wiring --------------------------------------------------------------------------------------
 chrome.commands.onCommand.addListener((command, tab) => { if (command === 'toggle-dictation') toggle(tab).catch(error => fail(String(error.message || error), tab?.id)); });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.target === 'offscreen') return;
   (async () => {
-    if (message.type === 'toggle') await toggle(message.tabId != null ? await chrome.tabs.get(message.tabId) : undefined);
-    else if (message.type === 'rec-limit') await stopDictation();
-    sendResponse({ ok: true });
+    if (message.type === 'toggle') { await toggle(message.tabId != null ? await chrome.tabs.get(message.tabId) : undefined); sendResponse({ ok: true }); }
+    else if (message.type === 'rec-limit') { await stopDictation(); sendResponse({ ok: true }); }
+    else if (message.type === 'transcript-edit') sendResponse({ ok: true, value: await editTranscript(String(message.value), String(message.base)) });
+    else if (message.type === 'transcript-clear') { await clearTranscript(); sendResponse({ ok: true }); }
+    else sendResponse({ ok: false });
   })().catch(error => { fail(String(error.message || error), message.tabId); sendResponse({ ok: false }); });
   return true;
 });
@@ -236,7 +306,12 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== 'local') return;
   if (changes.enabled && changes.enabled.newValue === false) await cancel('Extension turned off.');
   else await updateBadge(await getState());
+  if (changes.enabled) chrome.contextMenus.update('enabled', { checked: changes.enabled.newValue !== false }, () => void chrome.runtime.lastError);
 });
 
-chrome.runtime.onInstalled.addListener(async () => { await chrome.storage.session.set(IDLE); await updateBadge(IDLE); });
-chrome.runtime.onStartup.addListener(async () => { await chrome.storage.session.set(IDLE); await updateBadge(IDLE); });
+// Refresh the hover text if the user changes the shortcut (Chrome 130+ reports this).
+if (chrome.commands.onChanged) chrome.commands.onChanged.addListener(async () => updateBadge(await getState()));
+getState().then(updateBadge);
+
+chrome.runtime.onInstalled.addListener(async () => { await chrome.storage.session.set(IDLE); await updateBadge(IDLE); createMenus(); });
+chrome.runtime.onStartup.addListener(async () => { await chrome.storage.session.set(IDLE); await updateBadge(IDLE); createMenus(); });

@@ -11,8 +11,7 @@
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "RDX AI MedNotes Dictation",
-    "default_popup": "popup.html",
+    "default_title": "Click to start or stop dictation. Right-click for transcripts and settings.",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png"
@@ -25,8 +24,18 @@
   "background": {
     "service_worker": "background.js"
   },
-  "permissions": ["storage", "offscreen", "activeTab", "scripting"],
-  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "permissions": [
+    "storage",
+    "offscreen",
+    "activeTab",
+    "scripting",
+    "sidePanel",
+    "contextMenus"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
   "commands": {
     "toggle-dictation": {
       "suggested_key": {
@@ -35,5 +44,8 @@
       },
       "description": "Start or stop dictation in the focused text field"
     }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
   }
 }
